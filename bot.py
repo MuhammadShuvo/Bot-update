@@ -210,7 +210,7 @@ T = {
         "pick_country": "📲 <b>[ GET ACTIVE NODE ]</b>\n\n🎯 Service: <b>{sid}</b>\n🌍 Select country:",
         "no_numbers": "🛑 <b>No numbers available right now.</b>",
         "scanning": "{flag} <b>{country} {sid} Allocated</b> ✅\n\n<i>⏳ Waiting for OTP........</i>",
-        "success": "{country} · <b>{sid}</b>\n📟 <code>{num}</code>\n🕒 {time}\n💵 +{rate} BDT",
+        "success": "{country} · <b>{svc}</b>\n📟 <code>{num}</code>\n🕒 {time}\n💵 +{rate} BDT",
         "timeout": "⌛ <b>No OTP received.</b> Try another number.",
         "cc": "🌍 With country code", "nocc": "🔢 Without country code",
         "change": "🔄 Change Number", "view_otp": "📩 View OTP", "cancel": "❌ Cancel", "back": "🔙 Back", "cancelled": "Cancelled.",
@@ -266,7 +266,7 @@ T = {
         "pick_country": "📲 <b>[ নম্বর নোড কানেকশন ]</b>\n\n🎯 সার্ভিস: <b>{sid}</b>\n🌍 দেশ সিলেক্ট করুন:",
         "no_numbers": "🛑 <b>এখন কোনো নম্বর নেই।</b>",
         "scanning": "{flag} <b>{country} {sid} বরাদ্দ</b> ✅\n\n<i>⏳ ওটিপির অপেক্ষায়........</i>",
-        "success": "{country} · <b>{sid}</b>\n📟 <code>{num}</code>\n🕒 {time}\n💵 +{rate} BDT",
+        "success": "{country} · <b>{svc}</b>\n📟 <code>{num}</code>\n🕒 {time}\n💵 +{rate} BDT",
         "timeout": "⌛ <b>ওটিপি আসেনি।</b> অন্য নম্বর নিন।",
         "cc": "🌍 কান্ট্রি কোড সহ", "nocc": "🔢 কান্ট্রি কোড ছাড়া",
         "change": "🔄 নম্বর পরিবর্তন", "view_otp": "📩 ওটিপি দেখুন", "cancel": "❌ বাতিল", "back": "🔙 ফিরে যান", "cancelled": "বাতিল করা হয়েছে।",
@@ -795,17 +795,16 @@ def ims_to_record(r):
             "message": r.get("content", ""), "createdAt": r.get("time", "")}
 
 # IMS rate-limit protection: IMS is polled at most every IMS_POLL_SECONDS (Teleroutex still polls every POLL_SECONDS).
-# On HTTP 429 it waits (Retry-After if sent, else 60s doubling up to 300s), and resets after the next success.
-IMS_POLL_SECONDS = float(os.environ.get("IMS_POLL_SECONDS", "20"))
-IMS_BACKOFF_START, IMS_BACKOFF_MAX = 60, 300
+# On HTTP 429 it waits a short fixed time (Retry-After if sent, else 15s, max 60s) — no doubling, so OTPs stay fast.
+IMS_POLL_SECONDS = float(os.environ.get("IMS_POLL_SECONDS", "25"))
+IMS_BACKOFF_START, IMS_BACKOFF_MAX = 15, 60
 _ims_next_ok = 0.0
-_ims_backoff = 0
 
 class PanelSkipped(Exception):
     """Panel intentionally not polled right now (throttled / rate-limited). Not an error."""
 
 async def fetch_ims():
-    global _ims_next_ok, _ims_backoff
+    global _ims_next_ok
     now = time.monotonic()
     if now < _ims_next_ok:
         raise PanelSkipped()
@@ -814,17 +813,16 @@ async def fetch_ims():
         r = await c.get(IMS_API_URL, params={"limit": IMS_LIMIT},
                         headers={"Authorization": f"Bearer {IMS_API_TOKEN}"})   # token in a header: never in a URL or log
     if r.status_code == 429:
-        _ims_backoff = min(_ims_backoff * 2, IMS_BACKOFF_MAX) if _ims_backoff else IMS_BACKOFF_START
-        wait = _ims_backoff
+        wait = IMS_BACKOFF_START
         try:
-            wait = max(wait, min(int(float(r.headers.get("Retry-After", 0))), 600))
+            wait = max(wait, min(int(float(r.headers.get("Retry-After", 0))), IMS_BACKOFF_MAX))
         except (TypeError, ValueError):
             pass
+        wait = min(wait, IMS_BACKOFF_MAX)
         _ims_next_ok = time.monotonic() + wait
         log.info("IMS rate-limited, waiting %ss", int(wait))
         raise PanelSkipped()
     r.raise_for_status()
-    _ims_backoff = 0
     return [ims_to_record(x) for x in r.json().get("records", [])]
 
 _panel_ready = set()
@@ -1005,6 +1003,19 @@ def label_id(label):
 def num_label(sid, n):
     return db.get("labels", {}).get(f"{sid}:{n}")
 
+def svc_label(sid, num=None, e=None):
+    """Service + batch name for OTP messages, e.g. 'AGODA · India1'."""
+    lab = None
+    if e and e.get("label"):
+        lab = e["label"]
+    if not lab and e and e.get("bid"):
+        lab = db.get("batch_ids", {}).get(e["bid"])
+    if not lab and num:
+        lab = num_label(sid, num)
+    if lab:
+        return f"{sid} · {lab}"
+    return sid
+
 def add_to_pool(nums, sid, label=None):
     """Add numbers to the pool of ONE service (WHATSAPP, FACEBOOK, ...). `label` = optional batch name."""
     pool = db["pools"].setdefault(sid, [])
@@ -1082,8 +1093,8 @@ async def on_document(update, ctx):
             n = remove_from_pool(extract_numbers(raw), sid)
             await update.message.reply_text(f"🗑 Removed {n} numbers from {sid}. {sid} pool: {len(db['pools'][sid])}")
         return
-    # service is taken from: caption > file name (e.g. facebook.txt) > service chosen in ADMIN PANEL
-    sid = detect_service(update.message.caption, doc.file_name) or ctx.user_data.get("addsvc")
+    # service: Admin Panel choice first (always), then caption / file name
+    sid = ctx.user_data.get("addsvc") or detect_service(update.message.caption, doc.file_name)
     if not sid:
         return await update.message.reply_text(
             "❓ Which service are these numbers for?\nOpen ADMIN PANEL and tap a service button, "
@@ -1398,7 +1409,7 @@ def traffic_text(u):
         if not t or t < since:
             continue
         _, label = country_of(x["num"])        # already "🇮🇹 Italy"
-        sv = stats.setdefault(x["sid"], {})
+        sv = stats.setdefault(svc_label(x["sid"], x["num"]), {})   # service + sub-service, e.g. "AGODA · Fresh"
         sv[label] = sv.get(label, 0) + 1
     head = (f"📈 <b>REAL-TIME TRAFFIC REPORT</b>\n━━━━━━━━━━━━━━━━━━━━━━\n\n"
             f"🌘 <b>LAST {TRAFFIC_MINUTES} MINUTES (HOT TRAFFIC):</b>\n\n")
@@ -1520,7 +1531,8 @@ ACTIVE = {}   # number -> {"uid","sid","country","msg","task"}
 
 def persist_held(num, e):
     db["held"][num] = {"uid": e["uid"], "sid": e["sid"], "country": e["country"], "fmt": e["fmt"],
-                       "prefix": e["prefix"], "bid": e.get("bid"), "since": e["since"].isoformat()}
+                       "prefix": e["prefix"], "bid": e.get("bid"), "label": e.get("label"),
+                       "since": e["since"].isoformat()}
     save()
 
 def load_held():
@@ -1528,8 +1540,10 @@ def load_held():
     for num, h in db.get("held", {}).items():
         if num in ACTIVE or h["uid"] not in db["users"]:
             continue
+        lab = h.get("label") or num_label(h["sid"], num)
         ACTIVE[num] = {"uid": h["uid"], "sid": h["sid"], "country": h["country"], "fmt": h.get("fmt", "cc"),
-                       "prefix": h.get("prefix", ""), "bid": h.get("bid"), "msg": None, "moved": True, "count": 0, "task": None,
+                       "prefix": h.get("prefix", ""), "bid": h.get("bid"), "label": lab,
+                       "msg": None, "moved": True, "count": 0, "task": None,
                        "since": parse_time(h["since"]) or datetime.now(timezone.utc)}
     if db.get("held"):
         log.info("Loaded %s old numbers that still deliver OTPs", len(db["held"]))
@@ -1628,8 +1642,10 @@ async def allocate(update, ctx, u, sid, prefix, replace=None, bid=None):
         u["dn"] += 1
         bump(u, "nh")
         _, country = country_of(num)
+        lab = label or num_label(sid, num)
         entry = {"uid": uid, "sid": sid, "country": country, "msg": msg, "prefix": prefix, "fmt": fmt,
-                 "batch": batch, "bid": bid, "nums": list(picks), "since": datetime.now(timezone.utc) - timedelta(seconds=30)}
+                 "batch": batch, "bid": bid, "label": lab, "nums": list(picks),
+                 "since": datetime.now(timezone.utc) - timedelta(seconds=30)}
         entry["task"] = None                  # no timer: the user keeps the number and is paid for every SMS on it
         ACTIVE[num] = entry
         persist_held(num, entry)              # saved, so it still works after a restart
@@ -1662,7 +1678,7 @@ async def allocate_from_search(update, ctx, u, query):
         bump(u, "nh")
         _, country = country_of(num)
         entry = {"uid": uid, "sid": sid, "country": country, "msg": msg, "prefix": query, "fmt": fmt,
-                 "batch": batch, "bid": None, "nums": list(picks),
+                 "batch": batch, "bid": None, "label": num_label(sid, num), "nums": list(picks),
                  "since": datetime.now(timezone.utc) - timedelta(seconds=30), "task": None}
         ACTIVE[num] = entry
         persist_held(num, entry)
@@ -1720,16 +1736,18 @@ async def complete(ctx, num, otp, cli=None):
     cut = datetime.now(timezone.utc) - timedelta(minutes=max(TRAFFIC_MINUTES, 15) + 15)
     db["traffic"] = [x for x in db["traffic"] if (parse_time(x.get("t")) or cut) >= cut]   # drop old entries
     save()
-    text = tr(u, "success", country=e["country"], sid=e["sid"], num=fmt_num(num, e["fmt"]),
+    svc = svc_label(e["sid"], num, e)
+    text = tr(u, "success", country=e["country"], svc=svc, sid=e["sid"], num=fmt_num(num, e["fmt"]),
               otp=esc(otp), rate=rate, time=local_time())
     await send_holder(ctx.bot, e, text, otp)
     await post_public(ctx, e, num, otp, cli)
 
 def public_text(e, num, otp, cli=None):
-    """Public OTP group message: which service, country, masked number; the code is hidden."""
+    """Public OTP group message: service + batch, country, masked number; the code is hidden."""
     now = datetime.now(timezone(timedelta(hours=TIMEZONE_HOURS))).strftime("%H:%M:%S")
+    svc = svc_label(e["sid"], num, e)
     lines = ["🔔 <b>OTP RECEIVED</b>",
-             f"📱 Service: <b>{esc(e['sid'])}</b>",
+             f"📱 Service: <b>{esc(svc)}</b>",
              f"🌍 Country: {esc(e['country'])}",
              f"📟 Number: <code>+{num[:-3]}•••</code>"]
     if cli:
@@ -1811,7 +1829,8 @@ async def forward_text(app, num, text, cli, e):
         cut = datetime.now(timezone.utc) - timedelta(minutes=max(TRAFFIC_MINUTES, 15) + 15)
         db["traffic"] = [x for x in db["traffic"] if (parse_time(x.get("t")) or cut) >= cut]
         save()
-        body = (f"{esc(e['country'])} · <b>{esc(e['sid'])}</b>\n"
+        svc = svc_label(e["sid"], num, e)
+        body = (f"{esc(e['country'])} · <b>{esc(svc)}</b>\n"
                 f"📟 <code>{esc(fmt_num(num, e['fmt']))}</code>\n"
                 + (f"📨 Sender: {esc(cli)}\n" if cli else "")
                 + f"🕒 {local_time()}\n💵 +{rate} BDT\n\n{esc((text or '')[:800])}")
@@ -1820,8 +1839,9 @@ async def forward_text(app, num, text, cli, e):
         return
     sid = e["sid"] if e else guess_service(cli, text)
     country = e["country"] if e else country_of(num)[1]
+    svc = svc_label(sid, num, e) if e else sid
     now = datetime.now(timezone(timedelta(hours=TIMEZONE_HOURS))).strftime("%H:%M:%S")
-    lines = ["📩 <b>SMS RECEIVED</b>", f"📱 Service: <b>{esc(sid)}</b>", f"🌍 Country: {esc(country)}",
+    lines = ["📩 <b>SMS RECEIVED</b>", f"📱 Service: <b>{esc(svc)}</b>", f"🌍 Country: {esc(country)}",
              f"📟 Number: <code>+{num[:-3]}•••</code>"]
     if cli:
         lines.append(f"📨 Sender: {esc(cli)}")
