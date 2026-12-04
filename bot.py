@@ -1,5 +1,5 @@
 """
-OTP Bot – Version 2.0
+OTP Bot – Version 4.0
 Telegram number / OTP bot (python-telegram-bot v20+)
 
 API Mode (Railway Ready) – polls Teleroutex / IMS SMS for OTPs.
@@ -11,6 +11,7 @@ Setup:
     export CHANNEL_ID="-100..."
     export CHANNEL_LINK="https://t.me/yourchannel"
     export TELEROUTEX_API_KEY="..."   # or full MESSAGES_URL
+    export EXTRA_PANELS='[...]'        # optional: any extra panels (Lamix etc.), JSON list - see EXTRA PANELS section
     python bot.py
 
 Admin adds numbers by sending a .txt / .csv file (one number per line)
@@ -35,9 +36,12 @@ from urllib.parse import urlencode
 import httpx
 import pyotp
 from telegram import (
+    BotCommand,
+    BotCommandScopeChat,
     CopyTextButton,
     InlineKeyboardButton,
     InlineKeyboardMarkup,
+    MenuButtonCommands,
     ReplyKeyboardMarkup,
     Update,
 )
@@ -51,7 +55,7 @@ from telegram.ext import (
 )
 
 # ==================== VERSION ====================
-VERSION = "2.0"
+VERSION = "4.0"
 
 logging.basicConfig(
     level=logging.INFO,
@@ -63,7 +67,7 @@ for _n in ("httpx", "httpcore"):
     logging.getLogger(_n).setLevel(logging.WARNING)
 log = logging.getLogger("bot")
 
-print("=== NEW BOT CODE LOADED - VERSION 2.0 ===")
+print("=== NEW BOT CODE LOADED - VERSION 4.0 ===")
 log.info("=== NEW BOT CODE LOADED - VERSION %s ===", VERSION)
 
 # ==================== CONFIG ====================
@@ -131,6 +135,7 @@ KEEP_OLD_MINUTES = 0          # after Change Number, old numbers still deliver O
 POLL_SECONDS, POLL_TIMEOUT = 5, OTP_VALID_MINUTES * 60
 DB_FILE = os.environ.get("DB_FILE", "db.json")
 
+SERVICES_PER_ROW = int(os.environ.get("SERVICES_PER_ROW", "2"))   # service buttons per row in Get Number
 SERVICES = ["WHATSAPP", "TELEGRAM", "FACEBOOK", "INSTAGRAM", "TIKTOK"]
 # Country calling code -> (ISO country, display name). Used for the country menu and for removing the code.
 CALLING = {
@@ -213,7 +218,7 @@ T = {
         "success": "{country} · <b>{svc}</b>\n📟 <code>{num}</code>\n🕒 {time}\n💵 +{rate} BDT",
         "timeout": "⌛ <b>No OTP received.</b> Try another number.",
         "cc": "🌍 With country code", "nocc": "🔢 Without country code",
-        "change": "🔄 Change Number", "view_otp": "📩 View OTP", "cancel": "❌ Cancel", "back": "🔙 Back", "cancelled": "Cancelled.",
+        "change": "🔄 Change Number", "view_otp": "📩 View OTP", "cancel": "❌ Cancel", "back": "🔙 Back", "cancelled": "Cancelled.", "change_wait": "⏳ Please wait {s} seconds before changing numbers again.",
         "ask_2fa": "🔑 <b>Enter your 2FA Secret Key:</b>",
         "bad_2fa": "🛑 <b>INVALID SECRET KEY</b>",
         "code_2fa": "🔐 Code: <code>{c}</code>\n⏱ Valid for {s}s",
@@ -269,7 +274,7 @@ T = {
         "success": "{country} · <b>{svc}</b>\n📟 <code>{num}</code>\n🕒 {time}\n💵 +{rate} BDT",
         "timeout": "⌛ <b>ওটিপি আসেনি।</b> অন্য নম্বর নিন।",
         "cc": "🌍 কান্ট্রি কোড সহ", "nocc": "🔢 কান্ট্রি কোড ছাড়া",
-        "change": "🔄 নম্বর পরিবর্তন", "view_otp": "📩 ওটিপি দেখুন", "cancel": "❌ বাতিল", "back": "🔙 ফিরে যান", "cancelled": "বাতিল করা হয়েছে।",
+        "change": "🔄 নম্বর পরিবর্তন", "view_otp": "📩 ওটিপি দেখুন", "cancel": "❌ বাতিল", "back": "🔙 ফিরে যান", "cancelled": "বাতিল করা হয়েছে।", "change_wait": "⏳ নম্বর আবার পরিবর্তন করতে {s} সেকেন্ড অপেক্ষা করুন।",
         "ask_2fa": "🔑 <b>আপনার 2FA সিক্রেট কী পাঠান:</b>",
         "bad_2fa": "🛑 <b>ভুল সিক্রেট কী</b>",
         "code_2fa": "🔐 কোড: <code>{c}</code>\n⏱ মেয়াদ {s} সেকেন্ড",
@@ -825,6 +830,80 @@ async def fetch_ims():
     r.raise_for_status()
     return [ims_to_record(x) for x in r.json().get("records", [])]
 
+# ==================== EXTRA PANELS (config only, no code) ====================
+# Add any number of panels with ONE env var, EXTRA_PANELS (a JSON list). Example:
+# EXTRA_PANELS='[{"name":"NewPanel","url":"https://example.com/api/sms","token_env":"NEWPANEL_TOKEN",
+#   "auth":"bearer","params":{"limit":100},"records_path":"records",
+#   "map":{"number":"number","cli":"cli","message":"content","createdAt":"time","id":"id"},"poll_seconds":25}]
+# auth: "bearer" (Authorization: Bearer <token>) | "header:X-Name" | "query:paramName" | "none"
+# records_path / map values are dotted paths into the JSON (e.g. "data.docs"). "id" is optional (a hash is used).
+def _dig(obj, path):
+    for part in str(path).split("."):
+        if part == "":
+            continue
+        obj = obj.get(part) if isinstance(obj, dict) else None
+    return obj
+
+def make_generic_fetcher(cfg):
+    name = cfg["name"]
+    token = cfg.get("token") or os.environ.get(cfg.get("token_env", ""), "").strip()
+    auth = cfg.get("auth", "bearer")
+    mp = {"number": "number", "cli": "cli", "message": "message", "createdAt": "createdAt", **cfg.get("map", {})}
+    every = float(cfg.get("poll_seconds", 25))
+    state = {"next_ok": 0.0}
+
+    async def fetch():
+        now = time.monotonic()
+        if now < state["next_ok"]:
+            raise PanelSkipped()
+        state["next_ok"] = now + every
+        params, headers = dict(cfg.get("params", {})), dict(cfg.get("headers", {}))
+        if auth == "bearer":
+            headers["Authorization"] = f"Bearer {token}"
+        elif auth.startswith("header:"):
+            headers[auth.split(":", 1)[1]] = token
+        elif auth.startswith("query:"):
+            params[auth.split(":", 1)[1]] = token
+        async with httpx.AsyncClient(timeout=20) as c:
+            r = await c.get(cfg["url"], params=params, headers=headers)
+        if r.status_code == 429:
+            try:
+                wait = min(max(15, int(float(r.headers.get("Retry-After", 0)))), 60)
+            except (TypeError, ValueError):
+                wait = 15
+            state["next_ok"] = time.monotonic() + wait
+            log.info("%s rate-limited, waiting %ss", name, wait)
+            raise PanelSkipped()
+        r.raise_for_status()
+        rows = _dig(r.json(), cfg.get("records_path", "")) if cfg.get("records_path") else r.json()
+        out = []
+        for x in rows or []:
+            number, msg, ts = _dig(x, mp["number"]), _dig(x, mp["message"]), _dig(x, mp["createdAt"])
+            cli = _dig(x, mp["cli"])
+            rid = _dig(x, mp["id"]) if "id" in mp else None
+            if not rid:
+                rid = hashlib.sha1("|".join(str(v) for v in (ts, number, cli, msg)).encode("utf-8")).hexdigest()[:20]
+            out.append({"_id": f"{name}:{rid}", "number": number or "", "cli": cli,
+                        "message": msg or "", "createdAt": ts or ""})
+        return out
+    return fetch
+
+def build_panels():
+    """[(name, fetch_fn), ...] for Teleroutex, IMS (if token set) and every EXTRA_PANELS entry."""
+    panels = [("Teleroutex", fetch_teleroutex)]
+    if IMS_API_TOKEN:
+        panels.append(("IMS SMS", fetch_ims))
+    raw = os.environ.get("EXTRA_PANELS", "").strip()
+    if raw:
+        try:
+            for cfg in json.loads(raw):
+                panels.append((cfg["name"], make_generic_fetcher(cfg)))
+        except Exception as ex:
+            log.error("EXTRA_PANELS is invalid (%s: %s) - extra panels ignored", type(ex).__name__, ex)
+    return panels
+
+PANELS = build_panels()
+
 _panel_ready = set()
 
 async def _fetch_panel(name, fn):
@@ -840,7 +919,7 @@ async def _fetch_panel(name, fn):
 
 async def fetch_records():
     """All panels together. If one panel fails the other keeps working."""
-    panels = [("Teleroutex", fetch_teleroutex)] + ([("IMS SMS", fetch_ims)] if IMS_API_TOKEN else [])
+    panels = PANELS
     results = await asyncio.gather(*(_fetch_panel(n, f) for n, f in panels), return_exceptions=True)
     out, failed = [], []
     for (name, _), res in zip(panels, results):
@@ -979,16 +1058,75 @@ async def start(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text(tr(u, "welcome"), parse_mode="HTML",
                                         reply_markup=main_menu(u, update.effective_user.id))
 
+def main_country(nums):
+    """(display with flag, plain name) of the most common country in a list of numbers."""
+    cnt = {}
+    for n in nums:
+        pre, disp = country_of(n)
+        cnt[(disp, PREFIXES[pre][1] if pre in PREFIXES else disp)] = cnt.get((disp, PREFIXES[pre][1] if pre in PREFIXES else disp), 0) + 1
+    if not cnt:
+        return "—", ""
+    return max(cnt, key=cnt.get)
+
+AUTO_BROADCAST_UPLOAD = os.environ.get("AUTO_BROADCAST_UPLOAD", "1") != "0"   # send the upload report to all users
+
+async def broadcast_all(bot, text=None, from_chat=None, msg_id=None, skip=(), report_to=None):
+    """Send a text (or copy a message) to every user in the background. Reports the count to `report_to`."""
+    async def run():
+        ok = fail = 0
+        for uid in list(db["users"]):
+            if int(uid) in skip or db["users"][uid].get("banned"):
+                continue
+            try:
+                if msg_id:
+                    await bot.copy_message(int(uid), from_chat, msg_id)
+                else:
+                    await bot.send_message(int(uid), text)
+                ok += 1
+            except Exception:
+                fail += 1
+            await asyncio.sleep(0.05)
+        log.info("broadcast done: %s sent, %s failed", ok, fail)
+        if report_to:
+            try:
+                await bot.send_message(report_to, f"📣 Sent to {ok} users" + (f" ({fail} failed)" if fail else ""))
+            except Exception:
+                pass
+    asyncio.create_task(run())
+
+def upload_report(sid, nums, added, label=None):
+    """Confirmation text after numbers are added (file upload and /addnumbers)."""
+    total = len(nums)
+    country = main_country(nums)[0]
+    return ("✅ File uploaded successfully!\n"
+            "━━━━━━━━━━━━━━━━━━\n\n"
+            f"📌 Service: {sid}\n"
+            f"🌍 Country: {country}\n"
+            f"🏷 Range / Pool: ⚡{label or '—'}\n"
+            f"📊 Numbers in file: {total} pcs\n"
+            f"🚀 Newly added: {added} pcs\n"
+            f"🗑 Duplicates skipped: {total - added} pcs")
+
 async def addnumbers(update, ctx):
     if not is_admin(update.effective_user.id):
         return
     sid = ctx.args[0].upper() if ctx.args else ""
     if sid not in SERVICES:
         return await update.message.reply_text(
-            "Usage: /addnumbers SERVICE N1 N2 ...\nExample: /addnumbers FACEBOOK 8801892345612\n"
+            "Usage: /addnumbers SERVICE [batch name or -] N1 N2 ...\nExample: /addnumbers FACEBOOK Togo 1 8801892345612\n"
             "Services: " + ", ".join(SERVICES))
-    added = add_to_pool(parse_numbers("\n".join(ctx.args[1:])), sid)
-    await update.message.reply_text(f"✅ Added {added} numbers to {sid}. {sid} pool: {len(db['pools'][sid])}")
+    rest = ctx.args[1:]
+    k = 0
+    while k < len(rest) and not re.fullmatch(r"\+?\d[\d-]{6,}", rest[k]):
+        k += 1                                   # words before the first number = batch name
+    name = " ".join(rest[:k]).strip()
+    nums = parse_numbers("\n".join(rest[k:]))
+    label = main_country(nums)[1] if name in ("", "-") else " ".join(name.split())[:30]
+    added = add_to_pool(nums, sid, label or None)
+    rep = upload_report(sid, nums, added, label)
+    await update.message.reply_text(rep)
+    if AUTO_BROADCAST_UPLOAD and added:
+        await broadcast_all(ctx.bot, rep, skip=(update.effective_user.id,))
 
 def label_id(label):
     """Short id for a batch name (callback data is limited to 64 bytes)."""
@@ -1003,8 +1141,8 @@ def label_id(label):
 def num_label(sid, n):
     return db.get("labels", {}).get(f"{sid}:{n}")
 
-def svc_label(sid, num=None, e=None):
-    """Service + batch name for OTP messages, e.g. 'AGODA · India1'."""
+def pool_name(sid, num=None, e=None):
+    """Batch / pool name of a number (e.g. 'fresh'), or None."""
     lab = None
     if e and e.get("label"):
         lab = e["label"]
@@ -1012,9 +1150,12 @@ def svc_label(sid, num=None, e=None):
         lab = db.get("batch_ids", {}).get(e["bid"])
     if not lab and num:
         lab = num_label(sid, num)
-    if lab:
-        return f"{sid} · {lab}"
-    return sid
+    return lab
+
+def svc_label(sid, num=None, e=None):
+    """Service + batch name for OTP messages, e.g. 'AGODA · India1'."""
+    lab = pool_name(sid, num, e)
+    return f"{sid} · {lab}" if lab else sid
 
 def add_to_pool(nums, sid, label=None):
     """Add numbers to the pool of ONE service (WHATSAPP, FACEBOOK, ...). `label` = optional batch name."""
@@ -1112,7 +1253,7 @@ async def ask_batch_name(msg, ctx):
     p = ctx.user_data["pend"][0]
     await msg.reply_text(
         f"📝 {len(p['nums'])} numbers for {p['sid']}.\n"
-        f"Send a name for this batch (example: Togo 1), or send - for no name.")
+        f"Send a name for this batch (example: Togo 1), or send - to use the country name.")
 
 async def admin_cmds(update, ctx):
     if not is_admin(update.effective_user.id):
@@ -1230,16 +1371,17 @@ async def admin_cmds(update, ctx):
             added = add_to_pool(old, sid)
             await update.message.reply_text(f"✅ Moved {added} old numbers to {sid}")
         elif cmd == "broadcast":
-            text = " ".join(a)
-            ok = 0
-            for uid in list(db["users"]):
-                try:
-                    await ctx.bot.send_message(int(uid), text)
-                    ok += 1
-                except Exception:
-                    pass
-                await asyncio.sleep(0.05)
-            await update.message.reply_text(f"📣 Sent to {ok} users")
+            parts = update.message.text.split(None, 1)
+            reply = update.message.reply_to_message
+            if reply:                                   # reply to ANY message (text, photo, ...) with /broadcast
+                await broadcast_all(ctx.bot, from_chat=reply.chat_id, msg_id=reply.message_id,
+                                    report_to=update.effective_chat.id)
+            elif len(parts) > 1:
+                await broadcast_all(ctx.bot, parts[1], report_to=update.effective_chat.id)
+            else:
+                return await update.message.reply_text(
+                    "Usage: /broadcast TEXT\nOr reply to any message (text, photo, ...) with /broadcast")
+            await update.message.reply_text("📣 Sending to all users...")
     except (IndexError, KeyError, ValueError):
         await update.message.reply_text("Usage: /ban ID | /unban ID | /addbal ID AMOUNT | /setrate [SERVICE] AMOUNT | /rates | /delcountry SERVICE CODE | /delnumbers SERVICE N… | /addservice NAME | /delservice NAME | /clearnumbers SERVICE | /assign SERVICE | /broadcast TEXT")
 
@@ -1273,11 +1415,12 @@ async def on_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             await update.message.reply_text(tr(u, "bad_2fa"), parse_mode="HTML")
     elif state == "batchname" and is_admin(uid) and ctx.user_data.get("pend"):
         p = ctx.user_data["pend"].pop(0)
-        label = None if text in ("-", "") else " ".join(text.split())[:30]
+        label = (main_country(p["nums"])[1] or None) if text in ("-", "") else " ".join(text.split())[:30]
         added = add_to_pool(p["nums"], p["sid"], label)
-        await update.message.reply_text(
-            f"✅ Added {added} numbers to {p['sid']}" + (f" as batch “{label}”" if label else "")
-            + f". {p['sid']} pool: {len(db['pools'][p['sid']])}")
+        rep = upload_report(p["sid"], p["nums"], added, label)
+        await update.message.reply_text(rep)
+        if AUTO_BROADCAST_UPLOAD and added:
+            await broadcast_all(ctx.bot, rep, skip=(uid,))
         if ctx.user_data["pend"]:
             await ask_batch_name(update.message, ctx)
         else:
@@ -1399,32 +1542,60 @@ async def on_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             except Exception:
                 pass
 
-def traffic_text(u):
-    """Real-time traffic report: OTPs received in the last TRAFFIC_MINUTES minutes, per service and country."""
-    now = datetime.now(timezone.utc)
-    since = now - timedelta(minutes=TRAFFIC_MINUTES)
-    stats = {}                                 # service -> {country name: count}
+_SUP = str.maketrans("0123456789", "⁰¹²³⁴⁵⁶⁷⁸⁹")
+POOL_TWO_LINES = os.environ.get("POOL_TWO_LINES", "1") != "0"   # pool button: name + otp on line 1, stock (855) on line 2
+
+OTP_TAG_GAP = int(os.environ.get("OTP_TAG_GAP", "6"))      # empty space between the name and the otp tag (bigger = further right)
+_GAP = "\u2003" * OTP_TAG_GAP                               # em spaces: Telegram keeps these
+
+def otp_tag(n):
+    """Superscript tag '²⁰ ᵒᵗᵖ' placed away from the name, towards the button's corner; empty when there is no traffic."""
+    return f"{_GAP}{str(int(n)).translate(_SUP)} ᵒᵗᵖ" if n else ""
+
+def traffic_groups():
+    """OTPs of the last TRAFFIC_MINUTES minutes grouped by (service, pool name)."""
+    since = datetime.now(timezone.utc) - timedelta(minutes=TRAFFIC_MINUTES)
+    groups = {}                                # (sid, pool) -> {"cs": {country: n}, "pre": {prefix: n}, "n": total}
     for x in db.get("traffic", []):
         t = parse_time(x.get("t"))
         if not t or t < since:
             continue
-        _, label = country_of(x["num"])        # already "🇮🇹 Italy"
-        sv = stats.setdefault(svc_label(x["sid"], x["num"]), {})   # service + sub-service, e.g. "AGODA · Fresh"
-        sv[label] = sv.get(label, 0) + 1
+        lab = x["lab"] if "lab" in x else num_label(x["sid"], x["num"])   # old records have no stored pool name
+        pre, disp = country_of(x["num"])
+        g = groups.setdefault((x["sid"], lab or ""), {"cs": {}, "pre": {}, "n": 0})
+        g["cs"][disp] = g["cs"].get(disp, 0) + 1
+        g["pre"][pre] = g["pre"].get(pre, 0) + 1
+        g["n"] += 1
+    return sorted(groups.items(), key=lambda kv: -kv[1]["n"])
+
+def traffic_text(u):
+    """Real-time traffic report: OTPs received in the last TRAFFIC_MINUTES minutes, per service + pool and country."""
+    now = datetime.now(timezone.utc)
     head = (f"📈 <b>REAL-TIME TRAFFIC REPORT</b>\n━━━━━━━━━━━━━━━━━━━━━━\n\n"
             f"🌘 <b>LAST {TRAFFIC_MINUTES} MINUTES (HOT TRAFFIC):</b>\n\n")
     stamp = now.astimezone(timezone(timedelta(hours=TIMEZONE_HOURS))).strftime("%H:%M:%S")
     foot = f"\n━━━━━━━━━━━━━━━━━━━━━━\n🕐 <i>Updated {stamp} (Showing Real-Time OTP Volume)</i>"
-    if not stats:
+    groups = traffic_groups()
+    if not groups:
         return head + "No OTP received in this time." + foot
     blocks = []
-    for sid, cs in sorted(stats.items(), key=lambda kv: sum(kv[1].values()), reverse=True)[:10]:
-        rows = [f"   └ {lab} ⚡ <b>[{n} OTPs]</b>" for lab, n in sorted(cs.items(), key=lambda kv: kv[1], reverse=True)[:5]]
-        blocks.append(f"📱 <b>{esc(sid)}</b>\n" + "\n".join(rows))
-    return head + "\n\n".join(blocks) + "\n" + foot
+    for (sid, lab), g in groups[:10]:
+        rows = [f"   └ {c} ⚡ <b>[{n} OTPs]</b>" for c, n in sorted(g["cs"].items(), key=lambda kv: -kv[1])[:5]]
+        title = f"{esc(sid)}  ▸  🏷 {esc(lab)}" if lab else esc(sid)
+        blocks.append(f"📱 <b>{title}</b>\n" + "\n".join(rows))
+    return head + "\n\n".join(blocks) + "\n\n👇 <i>Tap a hot pool below to get its numbers</i>" + "\n" + foot
 
 def traffic_kb():
-    rows = [[InlineKeyboardButton("🔄 Refresh", callback_data="trf", api_kwargs={"style": "success"})]]
+    rows, btns = [], []
+    for (sid, lab), g in traffic_groups()[:6]:                     # one-tap buttons for the hottest pools
+        pre = max(g["pre"], key=g["pre"].get)
+        if not pre or sid not in SERVICES:
+            continue
+        flag = PREFIXES[pre][0] if pre in PREFIXES else "🌍"
+        name = f"{flag} {sid} · {lab}" if lab else f"{flag} {sid}"
+        btns.append(InlineKeyboardButton(name, callback_data=f"cty:{sid}:{pre}" + (f":{label_id(lab)}" if lab else "")))
+    rows += [btns[i:i + 2] for i in range(0, len(btns), 2)]
+    rows.append([InlineKeyboardButton("🔄 Refresh", callback_data="trf", api_kwargs={"style": "success"})])
     if OTP_GROUP_LINK:
         rows.append([InlineKeyboardButton("👀 OTP Group", url=OTP_GROUP_LINK, api_kwargs={"style": "success"})])
     return InlineKeyboardMarkup(rows)
@@ -1438,7 +1609,13 @@ async def do_action(update, ctx, u, action):
     uid = update.effective_user.id
     m = update.message
     if action == "get":
-        kb = [[eb(sv, sv, callback_data=f"svc:{sv}")] for sv in SERVICES]     # one per row, with emoji icon
+        per_svc = {}                                                            # service -> OTPs in the last TRAFFIC_MINUTES
+        for (sid_, _lab), g in traffic_groups():
+            per_svc[sid_] = per_svc.get(sid_, 0) + g["n"]
+        btns = [eb(sv + otp_tag(per_svc.get(sv)), sv, callback_data=f"svc:{sv}",
+                   api_kwargs=({"style": "success"} if per_svc.get(sv) else None))   # hot service = green + OTP count
+                for sv in SERVICES]
+        kb = [btns[i:i + SERVICES_PER_ROW] for i in range(0, len(btns), SERVICES_PER_ROW)]   # 2 per row
         await m.reply_text(tr(u, "pick_service"), parse_mode="HTML", reply_markup=InlineKeyboardMarkup(kb))
     elif action == "search":
         ctx.user_data["state"] = "search"
@@ -1507,20 +1684,20 @@ def scanning_text(u, country, sid, mins, nums, fmt):
     return tr(u, "scanning", flag=flag, country=country, sid=sid, mins=mins)
 
 def batch_kb(u, sid, prefix, nums, fmt, first_num, bid=None):
-    """Keyboard: one copy button per number, then format / change / view / cancel / back."""
-    mark = lambda k: ("✅ " if fmt == k else "") + tr(u, k)
+    """Keyboard: one copy button per number, then format toggle / change / view / back."""
     rows = []
     for n in nums:                      # one number per row = full-width green copy button
         flag = PREFIXES.get(country_of(n)[0], ("🌍", ""))[0]
         shown = fmt_num(n, fmt)
         rows.append([InlineKeyboardButton(f"{flag} {shown}", copy_text=CopyTextButton(text=shown),
                                           api_kwargs={"style": "success"})])
-    rows.append([eb(mark("cc"), "cc", callback_data=f"fmt:{first_num}:cc"),
-                 eb(mark("nocc"), "nocc", callback_data=f"fmt:{first_num}:nocc")])
+    # ONE button that shows the current format; each tap switches to the other one
+    other = "nocc" if fmt == "cc" else "cc"
+    rows.append([eb(tr(u, "cc" if fmt == "cc" else "nocc"), "cc" if fmt == "cc" else "nocc",
+                    callback_data=f"fmt:{first_num}:{other}")])
     rows.append([eb(tr(u, "change"), "change", callback_data=f"chg:{sid}:{prefix}:{first_num}" + (f":{bid}" if bid else "")),
                  view_btn(u, first_num)])
-    rows.append([eb(tr(u, "cancel"), "cancel", callback_data=f"cancel:{first_num}"),
-                 eb(tr(u, "back"), "back", callback_data=f"back:{sid}:{first_num}")])
+    rows.append([eb(tr(u, "back"), "back", callback_data=f"back:{sid}:{first_num}")])
     return InlineKeyboardMarkup(rows)
 
 def num_kb(u, sid, prefix, num, fmt):
@@ -1732,7 +1909,7 @@ async def complete(ctx, num, otp, cli=None):
         if rate:
             bump(u, "eh", rate)
             pay_referral(e["uid"], rate)
-    db["traffic"].append({"t": datetime.now(timezone.utc).isoformat(), "sid": e["sid"], "num": num})
+    db["traffic"].append({"t": datetime.now(timezone.utc).isoformat(), "sid": e["sid"], "num": num, "lab": pool_name(e["sid"], num, e)})
     cut = datetime.now(timezone.utc) - timedelta(minutes=max(TRAFFIC_MINUTES, 15) + 15)
     db["traffic"] = [x for x in db["traffic"] if (parse_time(x.get("t")) or cut) >= cut]   # drop old entries
     save()
@@ -1825,7 +2002,7 @@ async def forward_text(app, num, text, cli, e):
             if rate:
                 bump(u, "eh", rate)
                 pay_referral(e["uid"], rate)
-        db["traffic"].append({"t": datetime.now(timezone.utc).isoformat(), "sid": e["sid"], "num": num})
+        db["traffic"].append({"t": datetime.now(timezone.utc).isoformat(), "sid": e["sid"], "num": num, "lab": pool_name(e["sid"], num, e)})
         cut = datetime.now(timezone.utc) - timedelta(minutes=max(TRAFFIC_MINUTES, 15) + 15)
         db["traffic"] = [x for x in db["traffic"] if (parse_time(x.get("t")) or cut) >= cut]
         save()
@@ -1915,10 +2092,7 @@ async def api_check(app):
 
 async def api_poller(app):
     """API mode: poll all panels every POLL_SECONDS. Both Teleroutex + IMS run together."""
-    panels = ["Teleroutex"]
-    if IMS_API_TOKEN:
-        panels.append("IMS SMS")
-    log.info("API mode: dual-panel ready → %s  |  poll every %ss (IMS every %ss)", " + ".join(panels), POLL_SECONDS, int(IMS_POLL_SECONDS))
+    log.info("API mode: %s panel(s) ready → %s  |  poll every %ss", len(PANELS), " + ".join(n for n, _ in PANELS), POLL_SECONDS)
     while True:
         await asyncio.sleep(POLL_SECONDS)
         try:
@@ -1966,13 +2140,38 @@ async def backup_loop(app):
             except Exception as ex:
                 log.warning("auto backup failed: %s", type(ex).__name__)
 
+async def setup_menu(app):
+    """Always show the blue 'Menu' button next to the message box (commands list) for every user."""
+    user_cmds = [BotCommand("start", "Start the bot / main menu"),
+                 BotCommand("language", "Change language")]
+    admin_cmds_list = user_cmds + [
+        BotCommand("addnumbers", "Add numbers: SERVICE [batch] N1 N2"),
+        BotCommand("broadcast", "Send a message to all users"),
+        BotCommand("rates", "Show OTP rates"), BotCommand("setrate", "Set rate: [SERVICE] AMOUNT"),
+        BotCommand("addservice", "Add a service"), BotCommand("delservice", "Delete a service"),
+        BotCommand("delnumbers", "Delete numbers"), BotCommand("delcountry", "Delete a country from a service"),
+        BotCommand("clearnumbers", "Clear all numbers of a service"), BotCommand("assign", "Assign numbers"),
+        BotCommand("ban", "Ban a user"), BotCommand("unban", "Unban a user"), BotCommand("addbal", "Add balance"),
+        BotCommand("setotpgroup", "Set the OTP group"), BotCommand("testgroup", "Test the OTP group"),
+        BotCommand("backup", "Send a database backup"),
+    ]
+    try:
+        await app.bot.set_my_commands(user_cmds)
+        await app.bot.set_chat_menu_button(menu_button=MenuButtonCommands())   # default for all chats
+    except Exception as ex:
+        log.warning("menu setup failed: %s", ex)
+    for aid in ADMINS:                                                          # admins get the full list
+        try:
+            await app.bot.set_my_commands(admin_cmds_list, scope=BotCommandScopeChat(aid))
+        except Exception as ex:
+            log.info("admin menu for %s skipped: %s", aid, ex)
+
 async def post_init(app):
+    await setup_menu(app)
     load_held()
     await check_otp_group(app)
 
-    panels = "Teleroutex"
-    if IMS_API_TOKEN:
-        panels += " + IMS SMS"
+    panels = " + ".join(n for n, _ in PANELS)
     log.info("=== BOT v%s READY === SMS_SOURCE=%s | Panels: %s | OTP_GROUP_ID=%s",
              VERSION, SMS_SOURCE, panels, OTP_GROUP_ID)
 
@@ -2019,6 +2218,21 @@ async def on_source(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         await complete(ctx, num, mt.group(1))
 
 # ==================== CALLBACKS ====================
+CHANGE_COOLDOWN = 15            # seconds a user must wait between two Change Number taps
+CHANGE_LAST = {}                 # user id -> time of the last accepted Change Number tap
+
+def change_wait(uid):
+    """0 = Change Number allowed now (and the time is remembered); otherwise the seconds still to wait."""
+    now = time.monotonic()
+    left = CHANGE_COOLDOWN - (now - CHANGE_LAST.get(uid, -CHANGE_COOLDOWN))
+    if left > 0:
+        return int(left) + (1 if left % 1 else 0)
+    if len(CHANGE_LAST) > 5000:                                  # forget old users
+        for k in [k for k, t in CHANGE_LAST.items() if now - t > CHANGE_COOLDOWN]:
+            del CHANGE_LAST[k]
+    CHANGE_LAST[uid] = now
+    return 0
+
 async def on_cb(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     q = update.callback_query
     uid = update.effective_user.id
@@ -2026,6 +2240,10 @@ async def on_cb(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     u = get_user(update.effective_user)
     # Answer only after handling callbacks that need a custom popup text
     # (copy: and vo:). Everything else gets a silent answer here.
+    if data.startswith("chg:"):                    # Change Number: once every CHANGE_COOLDOWN seconds per user
+        wait = change_wait(uid)
+        if wait:
+            return await q.answer(tr(u, "change_wait", s=wait))
     if not data.startswith(("vo:", "copy:")):
         await q.answer()
 
@@ -2325,13 +2543,21 @@ async def on_cb(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         if not counts:
             return await q.edit_message_text(tr(u, "no_numbers"), parse_mode="HTML")
         btns = []
+        hot = dict(traffic_groups())                                   # (service, pool) -> OTP stats
         for (p, lab), c in sorted(counts.items(), key=lambda kv: -kv[1]):
             flag = PREFIXES[p][0] if p in PREFIXES else "🌍"
             if lab:
                 label = f"{flag} {lab} ({c})"
             else:
                 label = f"{PREFIXES[p][0]} {PREFIXES[p][1]} ({c})" if p in PREFIXES else f"🌍 Other ({c})"
-            btns.append(InlineKeyboardButton(label, callback_data=f"cty:{sid}:{p}" + (f":{label_id(lab)}" if lab else "")))
+            otps = hot.get((sid, lab or ""), {}).get("pre", {}).get(p, 0)
+            if POOL_TWO_LINES:
+                label = label.replace(f" ({c})", "") + otp_tag(otps) + f"\n({c})"      # Fresh ⁽¹⁰ ᵒᵗᵖ⁾ / (855)
+            else:
+                label += otp_tag(otps)
+            btns.append(InlineKeyboardButton(label,
+                                             callback_data=f"cty:{sid}:{p}" + (f":{label_id(lab)}" if lab else ""),
+                                             api_kwargs=({"style": "success"} if otps else None)))   # hot pool = green
         rows = [btns[i:i + 2] for i in range(0, len(btns), 2)]
         await q.edit_message_text(tr(u, "pick_country", sid=sid), parse_mode="HTML",
                                   reply_markup=InlineKeyboardMarkup(rows))
@@ -2426,13 +2652,21 @@ async def on_cb(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         if not counts:
             return await q.edit_message_text(tr(u, "no_numbers"), parse_mode="HTML")
         btns = []
+        hot = dict(traffic_groups())                                   # (service, pool) -> OTP stats
         for (p, lab), c in sorted(counts.items(), key=lambda kv: -kv[1]):
             flag = PREFIXES[p][0] if p in PREFIXES else "🌍"
             if lab:
                 label = f"{flag} {lab} ({c})"
             else:
                 label = f"{PREFIXES[p][0]} {PREFIXES[p][1]} ({c})" if p in PREFIXES else f"🌍 Other ({c})"
-            btns.append(InlineKeyboardButton(label, callback_data=f"cty:{sid}:{p}" + (f":{label_id(lab)}" if lab else "")))
+            otps = hot.get((sid, lab or ""), {}).get("pre", {}).get(p, 0)
+            if POOL_TWO_LINES:
+                label = label.replace(f" ({c})", "") + otp_tag(otps) + f"\n({c})"      # Fresh ⁽¹⁰ ᵒᵗᵖ⁾ / (855)
+            else:
+                label += otp_tag(otps)
+            btns.append(InlineKeyboardButton(label,
+                                             callback_data=f"cty:{sid}:{p}" + (f":{label_id(lab)}" if lab else ""),
+                                             api_kwargs=({"style": "success"} if otps else None)))   # hot pool = green
         rows = [btns[i:i + 2] for i in range(0, len(btns), 2)]
         await q.edit_message_text(tr(u, "pick_country", sid=sid), parse_mode="HTML",
                                   reply_markup=InlineKeyboardMarkup(rows))
@@ -2458,7 +2692,7 @@ async def on_cb(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 
 # ==================== MAIN ====================
 def main():
-    print("=== NEW BOT CODE LOADED - VERSION 2.0 ===")
+    print("=== NEW BOT CODE LOADED - VERSION 4.0 ===")
     log.info("=== STARTING BOT v%s ===", VERSION)
 
     app = ApplicationBuilder().token(BOT_TOKEN).post_init(post_init).build()
